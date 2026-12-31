@@ -60,8 +60,44 @@ def is_within_recent_hours(entry, hours=3):
         return True
 
 
-def extract_clean_sentences(raw_html, title=""):
-    """Clean HTML, remove duplicate titles, and keep only complete, uncut sentences."""
+def is_strictly_nepali_market_news(title, body):
+    """Strictly allow ONLY Nepal / NEPSE related news and block all Indian / foreign bank news."""
+    combined = f"{title} {body}".lower()
+
+    # 1. Hard block foreign/Indian terms
+    blocked_terms = [
+        "india", "indian", "rbi", "reserve bank of india", "mumbai", "delhi", "kolkata",
+        "chennai", "bengaluru", "sensex", "nifty", "bse", "nse india", "sebi", "rupee",
+        "inr", "dcb bank", "hdfc", "icici", "sbi bank", "axis bank", "kotak", "yes bank",
+        "pakistan", "bangladesh", "dhaka", "karachi", "sri lanka", "wall street", "nasdaq",
+        "भारत", "भारतीय", "मुम्बई", "दिल्ली", "सेन्सेक्स", "निफ्टी"
+    ]
+    if any(b in combined for b in blocked_terms):
+        return False
+
+    # 2. Must explicitly relate to Nepal / NEPSE ecosystem
+    nepal_markers = [
+        "nepal", "nepse", "kathmandu", "sebon", "nrb", "rastra bank", "meroshare", "cdsc",
+        "lalitpur", "pokhara", "biratnagar", "chitwan", "hydropower", "rupees", "npr",
+        "nabil", "global ime", "nicasia", "nic asia", "nmb", "sanima", "prabhu", "siddhartha",
+        "everest bank", "standard chartered", "himalayan bank", "kumari", "laxmi sunrise",
+        "machhapuchchhre", "citizens bank", "prime commercial", "agricultural development bank",
+        "nepal bank", "rastriya banijya", "muktinath", "garima", "shine resunga", "jyoti bikas",
+        "shangrila", "kamana", "mahalaxmi", "lumbini", "chhimek", "nirdhan", "sana kisan",
+        "deprosc", "swabalamban", "forward microfinance", "nepal life", "national life",
+        "lic nepal", "asian life", "surya jyoti", "himalayan everest", "sagarmatha lumbini",
+        "shikhar insurance", "neco", "siddhartha premier", "igi prudential", "nlgi",
+        "upper tamakoshi", "chilime", "butwal power", "arun valley", "sanima mai", "api power",
+        "ngadi", "radhi", "rasuwagadhi", "sanjjen", "madhya bhotekoshi", "sahash urja",
+        "mandakini", "super madi", "dordi", "singati", "mountain energy", "green ventures",
+        "नेपाल", "नेप्से", "काठमाडौँ", "काठमाडौं", "सेबोन", "राष्ट्र बैंक", "मेरोसेयर",
+        "ललितपुर", "पोखरा", "विराटनगर", "चितवन", "हाइड्रोपावर", "ब्रोकर", "आईपीओ", "लाभांश", "बोनस"
+    ]
+    return any(m in combined for m in nepal_markers)
+
+
+def extract_clean_sentences(raw_html, title="", max_chars=1800):
+    """Extract clean, detailed, uncut sentences (up to 1800 chars, well within Telegram's 4096 limit)."""
     soup = BeautifulSoup(raw_html, "html.parser")
     text = soup.get_text(" ", strip=True)
     text = re.sub(r"\s+", " ", text).strip()
@@ -69,7 +105,7 @@ def extract_clean_sentences(raw_html, title=""):
     for sep in [" - ", " | ", " – "]:
         if sep in text:
             parts = text.rsplit(sep, 1)
-            if len(parts[1]) < 40:
+            if len(parts[1]) < 45:
                 text = parts[0].strip()
 
     if title and text.lower().startswith(title.lower()):
@@ -87,7 +123,7 @@ def extract_clean_sentences(raw_html, title=""):
         s = s.strip()
         if len(s) < 15:
             continue
-        if char_count + len(s) <= 450:
+        if char_count + len(s) <= max_chars:
             selected.append(s)
             char_count += len(s)
         else:
@@ -97,10 +133,14 @@ def extract_clean_sentences(raw_html, title=""):
 
 
 def publish_message(text, reply_markup=None):
-    """Send message to Admin Private Bot AND Auto-Publish to Public Channel."""
+    """Send message to Admin Private Bot AND Auto-Publish to Public Channel (Max 4096 chars)."""
     if not BOT_TOKEN:
         print("CRITICAL: TELEGRAM_BOT_TOKEN missing in GitHub Secrets.")
         return False
+
+    # Safety guard for Telegram's 4096 character limit
+    if len(text) > 4000:
+        text = text[:3990].rsplit(" ", 1)[0]
 
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
     targets = []
@@ -168,7 +208,7 @@ def build_market_and_indicator_posts(is_closing=False):
             for l in losers:
                 msg += f"• {l.get('symbol')}: Rs. {l.get('ltp')} ({l.get('percentageChange')}%)\n"
 
-            msg += f"\n🔔 Daily NEPSE Analysis & Alerts:\n👉 {CHANNEL_USERNAME}"
+            msg += f"\n📡 Source: Nepal Stock Exchange (NEPSE)\n👉 {CHANNEL_USERNAME}"
             posts.append((msg, None))
 
             if turnover_stocks:
@@ -183,7 +223,7 @@ def build_market_and_indicator_posts(is_closing=False):
                 ind_msg += "\n📊 Technical Signal Note:\n"
                 ind_msg += "• Stocks leading in both turnover and positive price action indicate strong institutional accumulation.\n"
                 ind_msg += "• Watch support/resistance levels and RSI momentum before entering.\n"
-                ind_msg += f"\n👉 {CHANNEL_USERNAME}"
+                ind_msg += f"\n📡 Source: NEPSE Live Floor & Market Data\n👉 {CHANNEL_USERNAME}"
                 posts.append((ind_msg, None))
 
             return posts, None
@@ -205,7 +245,7 @@ def build_market_and_indicator_posts(is_closing=False):
                 cols = [c.text.strip() for c in r.find_all("td")]
                 if len(cols) >= 4:
                     msg += f"• {cols[0]}: Rs. {cols[1]} ({cols[3]}%)\n"
-            msg += f"\n🔔 Daily NEPSE Analysis & Alerts:\n👉 {CHANNEL_USERNAME}"
+            msg += f"\n📡 Source: ShareSansar / NEPSE\n👉 {CHANNEL_USERNAME}"
             posts.append((msg, None))
             return posts, None
         return [], "ShareSansar market table unavailable."
@@ -238,7 +278,8 @@ def scrape_proposed_dividends(history):
                         f"💵 Cash Dividend: {cash}%\n"
                         f"📊 Total Dividend: {total}%\n"
                         f"📅 Fiscal Year: {fy}\n\n"
-                        f"🔔 Instant NEPSE Alerts:\n👉 {CHANNEL_USERNAME}"
+                        f"📡 Source: ShareSansar / NEPSE Notice\n"
+                        f"👉 {CHANNEL_USERNAME}"
                     )
                     posts.append((post, None))
         return posts, None
@@ -273,6 +314,7 @@ def scrape_open_issues(history):
                             f"📦 Total Units: {units}\n"
                             f"🟢 Opening Date: {open_date}\n"
                             f"🔴 Closing Date: {close_date}\n\n"
+                            f"📡 Source: CDSC / ShareSansar Issue Portal\n"
                             f"👇 Tap below to open MeroShare IPO Application Form:\n"
                             f"👉 {CHANNEL_USERNAME}"
                         )
@@ -314,7 +356,8 @@ def scrape_agm_book_close(history):
                         f"🏢 Company: {company} ({symbol})\n"
                         f"📌 Book Close Date: {book_close}\n"
                         f"🏛 AGM Date: {agm_date}\n\n"
-                        f"🔔 Stay updated on NEPSE:\n👉 {CHANNEL_USERNAME}"
+                        f"📡 Source: NEPSE Corporate Disclosure / ShareSansar\n"
+                        f"👉 {CHANNEL_USERNAME}"
                     )
                     posts.append((post, None))
         return posts, None
@@ -322,16 +365,16 @@ def scrape_agm_book_close(history):
         return [], f"AGM Scraper Error: {e}"
 
 
-# 5. Curated Business, Bank, Hydro, Broker, Big-Player & IPO Result News
+# 5. Strictly Nepal Business, Bank, Hydro, Broker & IPO Result News (With Source Disclosure)
 def scrape_curated_business_news(history):
     feeds = [
-        "https://arthasarokar.com/feed",
-        "https://bizshala.com/feed",
-        "https://www.arthapath.com/feed",
-        "https://clickmandu.com/feed",
-        "https://merolagani.com/handlers/rss.ashx",
-        "https://news.google.com/rss/search?q=NEPSE+OR+SEBON+OR+NRB+OR+Hydropower+Nepal+OR+Commercial+Bank+Nepal+when:1d&hl=en-NP&gl=NP&ceid=NP:en",
-        "https://news.google.com/rss/search?q=नेप्से+OR+बैंक+OR+हाइड्रोपावर+OR+ब्रोकर+OR+सेबोन+OR+मौद्रिक+when:1d&hl=ne&gl=NP&ceid=NP:ne",
+        ("Arthasarokar", "https://arthasarokar.com/feed"),
+        ("Bizshala", "https://bizshala.com/feed"),
+        ("Arthapath", "https://www.arthapath.com/feed"),
+        ("Clickmandu", "https://clickmandu.com/feed"),
+        ("MeroLagani", "https://merolagani.com/handlers/rss.ashx"),
+        ("Nepal Market News", "https://news.google.com/rss/search?q=(NEPSE+OR+SEBON+OR+%22Nepal+Rastra+Bank%22+OR+%22Hydropower+Nepal%22+OR+%22Commercial+Bank+Nepal%22)+when:1d&hl=en-NP&gl=NP&ceid=NP:en"),
+        ("नेपाली सेयर बजार", "https://news.google.com/rss/search?q=(नेप्से+OR+सेबोन+OR+राष्ट्र+बैंक+OR+हाइड्रोपावर+OR+आईपीओ)+when:1d&hl=ne&gl=NP&ceid=NP:ne"),
     ]
     keywords = [
         "ipo", "fpo", "dividend", "bonus", "right", "book close", "agm", "result", "allotment",
@@ -345,7 +388,7 @@ def scrape_curated_business_news(history):
     individual_posts = []
     feed_errors = []
 
-    for feed_url in feeds:
+    for default_source, feed_url in feeds:
         try:
             feed = feedparser.parse(feed_url)
             if not feed.entries:
@@ -357,8 +400,23 @@ def scrape_curated_business_news(history):
                 raw_title = entry.get("title", "").strip()
                 raw_summary = entry.get("summary", "") or entry.get("description", "")
 
-                title = extract_clean_sentences(raw_title)
+                # Extract original publisher name if provided by Google News RSS
+                source_name = default_source
+                if hasattr(entry, "source") and isinstance(entry.source, dict) and entry.source.get("title"):
+                    source_name = entry.source.get("title").strip()
+                elif " - " in raw_title:
+                    parts = raw_title.rsplit(" - ", 1)
+                    if len(parts[1]) < 40:
+                        source_name = parts[1].strip()
+
+                title = extract_clean_sentences(raw_title, max_chars=300)
                 if not title or len(title) < 15:
+                    continue
+
+                clean_body = extract_clean_sentences(raw_summary, title=title, max_chars=1800)
+
+                # Strictly verify it is about Nepal / NEPSE (blocks all Indian RBI / DCB bank news)
+                if not is_strictly_nepali_market_news(title, clean_body):
                     continue
 
                 h = get_hash(title.lower())
@@ -369,7 +427,6 @@ def scrape_curated_business_news(history):
                 if any(k in title_lower for k in keywords):
                     history.append(h)
 
-                    clean_body = extract_clean_sentences(raw_summary, title=title)
                     body_block = f"\n\n📝 {clean_body}" if clean_body else ""
 
                     is_ipo_result = ("ipo" in title_lower or "आईपीओ" in title_lower) and any(
@@ -380,6 +437,7 @@ def scrape_curated_business_news(history):
                         post = (
                             f"🎊 IPO RESULT / ALLOTMENT PUBLISHED\n\n"
                             f"📌 {title}{body_block}\n\n"
+                            f"📡 Source: {source_name}\n"
                             f"👇 Enter your 16-digit BOID in our Bot or CDSC Form to check your result:\n"
                             f"👉 {CHANNEL_USERNAME}"
                         )
@@ -404,14 +462,15 @@ def scrape_curated_business_news(history):
                         post = (
                             f"📰 NEPSE & BUSINESS INTELLIGENCE\n\n"
                             f"📌 {title}{body_block}\n\n"
-                            f"🔔 Clean & Fast Market Updates:\n👉 {CHANNEL_USERNAME}"
+                            f"📡 Source: {source_name}\n"
+                            f"👉 {CHANNEL_USERNAME}"
                         )
                         individual_posts.append((post, None))
 
                     if len(individual_posts) >= 6:
                         return individual_posts, feed_errors
         except Exception as e:
-            feed_errors.append(f"Feed Error ({feed_url}): {e}")
+            feed_errors.append(f"Feed Error ({default_source}): {e}")
 
     return individual_posts, feed_errors
 
