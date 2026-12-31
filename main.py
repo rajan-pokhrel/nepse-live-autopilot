@@ -1,18 +1,21 @@
 import os
+import re
 import json
 import hashlib
 import time
+import calendar
 import requests
 import feedparser
 from bs4 import BeautifulSoup
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import pytz
 
 # Credentials fetched automatically from GitHub Secrets
 BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
 ADMIN_CHAT_ID = os.environ.get("ADMIN_CHAT_ID")
-HISTORY_FILE = "data/history.json"
 CHANNEL_USERNAME = "@NEPSESMARTUPDATES"
+BOT_USERNAME = "nepse_radar_alert_bot"
+HISTORY_FILE = "data/history.json"
 
 # Nepal Standard Time (NPT)
 nepal_tz = pytz.timezone("Asia/Kathmandu")
@@ -38,51 +41,99 @@ def load_history():
 def save_history(history):
     os.makedirs(os.path.dirname(HISTORY_FILE), exist_ok=True)
     with open(HISTORY_FILE, "w", encoding="utf-8") as f:
-        json.dump(history[-600:], f, ensure_ascii=False, indent=2)
+        json.dump(history[-800:], f, ensure_ascii=False, indent=2)
 
 
 def get_hash(text):
     return hashlib.md5(text.encode("utf-8")).hexdigest()
 
 
-def clean_text(raw_text):
-    """Remove HTML tags and source suffixes so only clean plain text remains."""
-    soup = BeautifulSoup(raw_text, "html.parser")
+def is_within_recent_hours(entry, hours=3):
+    """Filter only fresh updates published within the last 2-3 hours."""
+    parsed_time = entry.get("published_parsed") or entry.get("updated_parsed")
+    if not parsed_time:
+        return True
+    try:
+        pub_dt = datetime.fromtimestamp(calendar.timegm(parsed_time), tz=timezone.utc).astimezone(nepal_tz)
+        return (now - pub_dt) <= timedelta(hours=hours)
+    except Exception:
+        return True
+
+
+def extract_clean_sentences(raw_html, title=""):
+    """Clean HTML, remove duplicate titles, and keep only complete, uncut sentences."""
+    soup = BeautifulSoup(raw_html, "html.parser")
     text = soup.get_text(" ", strip=True)
-    # Remove trailing portal names like ' - ShareSansar' or ' | Arthasarokar'
+    text = re.sub(r"\s+", " ", text).strip()
+
     for sep in [" - ", " | ", " – "]:
         if sep in text:
             parts = text.rsplit(sep, 1)
-            if len(parts[1]) < 35:
+            if len(parts[1]) < 40:
                 text = parts[0].strip()
-    return text
+
+    if title and text.lower().startswith(title.lower()):
+        text = text[len(title):].lstrip(" :-–|")
+
+    if text.endswith("...") or text.endswith("…"):
+        sentences = re.split(r"(?<=[।.!?])\s+", text)
+        complete = [s for s in sentences if not (s.endswith("...") or s.endswith("…"))]
+        text = " ".join(complete).strip()
+
+    sentences = re.split(r"(?<=[।.!?])\s+", text)
+    selected = []
+    char_count = 0
+    for s in sentences:
+        s = s.strip()
+        if len(s) < 15:
+            continue
+        if char_count + len(s) <= 450:
+            selected.append(s)
+            char_count += len(s)
+        else:
+            break
+
+    return " ".join(selected).strip()
 
 
-def send_telegram_post(text):
-    if not BOT_TOKEN or not ADMIN_CHAT_ID:
-        print("CRITICAL: TELEGRAM_BOT_TOKEN or ADMIN_CHAT_ID missing in GitHub Secrets.")
+def publish_message(text, reply_markup=None):
+    """Send message to Admin Private Bot AND Auto-Publish to Public Channel."""
+    if not BOT_TOKEN:
+        print("CRITICAL: TELEGRAM_BOT_TOKEN missing in GitHub Secrets.")
         return False
 
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-    payload = {
-        "chat_id": ADMIN_CHAT_ID,
-        "text": text,
-        "disable_web_page_preview": True,
-    }
-    try:
-        res = requests.post(url, json=payload, timeout=20)
-        if res.status_code != 200:
-            print(f"Telegram API Error: {res.text}")
-        time.sleep(1.5)  # Prevent Telegram rate limit when sending individual posts
-        return res.status_code == 200
-    except Exception as e:
-        print(f"Telegram Connection Error: {e}")
-        return False
+    targets = []
+    if ADMIN_CHAT_ID:
+        targets.append(ADMIN_CHAT_ID)
+    if CHANNEL_USERNAME:
+        targets.append(CHANNEL_USERNAME)
+
+    success = False
+    for chat_id in targets:
+        payload = {
+            "chat_id": chat_id,
+            "text": text,
+            "disable_web_page_preview": True,
+        }
+        if reply_markup:
+            payload["reply_markup"] = reply_markup
+
+        try:
+            res = requests.post(url, json=payload, timeout=20)
+            if res.status_code == 200:
+                success = True
+            else:
+                print(f"Telegram API Error ({chat_id}): {res.text}")
+        except Exception as e:
+            print(f"Telegram Connection Error ({chat_id}): {e}")
+
+    return success
 
 
-# 1. Live Market Summary (Clean Plain Text)
-def scrape_market_data(is_closing=False):
-    # Primary Source: nepse-scraper
+# 1. Market Pulse, Sector Rotation & Smart Money / Volume Indicators
+def build_market_and_indicator_posts(is_closing=False):
+    posts = []
     try:
         from nepse_scraper import Nepse_scraper
 
@@ -91,20 +142,21 @@ def scrape_market_data(is_closing=False):
         gainers = scraper.get_top_gainers()[:5]
         losers = scraper.get_top_losers()[:5]
         sub_indices = scraper.get_sub_indices()
+        turnover_stocks = scraper.get_top_turnover()[:5]
 
         if summary and gainers:
-            title = "🏁 NEPSE MARKET CLOSING SUMMARY" if is_closing else "📊 NEPSE LIVE MARKET UPDATE"
+            title = "🏁 NEPSE MARKET CLOSING REPORT" if is_closing else "📊 NEPSE LIVE MARKET & SECTOR PULSE"
             msg = f"{title}\n🕒 {current_time_str}\n\n"
             msg += f"📈 NEPSE Index: {summary.get('NEPSE Index', 'N/A')}\n"
             msg += f"💰 Total Turnover: Rs. {summary.get('Total Turnover Rs:', 'N/A')}\n"
             msg += f"🔄 Traded Shares: {summary.get('Total Traded Shares', 'N/A')}\n\n"
 
-            if is_closing and sub_indices:
-                msg += "🏛 Sector Performance:\n"
-                for sec in sub_indices[:6]:
+            if sub_indices:
+                msg += "🏛 Sector Rotation (Banking, Hydro & Others):\n"
+                for sec in sub_indices[:7]:
                     sec_name = sec.get("index", "Sector")
-                    sec_chg = sec.get("percentageChange", 0)
-                    icon = "🟢" if float(sec_chg) >= 0 else "🔴"
+                    sec_chg = float(sec.get("percentageChange", 0))
+                    icon = "🟢" if sec_chg >= 0 else "🔴"
                     msg += f"{icon} {sec_name}: {sec_chg}%\n"
                 msg += "\n"
 
@@ -116,14 +168,30 @@ def scrape_market_data(is_closing=False):
             for l in losers:
                 msg += f"• {l.get('symbol')}: Rs. {l.get('ltp')} ({l.get('percentageChange')}%)\n"
 
-            msg += f"\n🔔 Join for daily NEPSE updates:\n👉 {CHANNEL_USERNAME}"
-            return msg, None
+            msg += f"\n🔔 Daily NEPSE Analysis & Alerts:\n👉 {CHANNEL_USERNAME}"
+            posts.append((msg, None))
+
+            if turnover_stocks:
+                ind_msg = f"📡 SMART MONEY & VOLUME INDICATOR\n🕒 {current_time_str}\n\n"
+                ind_msg += "💎 Top Institutional / High-Turnover Stocks:\n"
+                for t in turnover_stocks:
+                    sym = t.get("symbol", "")
+                    ltp = t.get("ltp", "")
+                    turn = t.get("turnover", "")
+                    ind_msg += f"• {sym} — LTP: Rs. {ltp} | Turnover: Rs. {turn}\n"
+
+                ind_msg += "\n📊 Technical Signal Note:\n"
+                ind_msg += "• Stocks leading in both turnover and positive price action indicate strong institutional accumulation.\n"
+                ind_msg += "• Watch support/resistance levels and RSI momentum before entering.\n"
+                ind_msg += f"\n👉 {CHANNEL_USERNAME}"
+                posts.append((ind_msg, None))
+
+            return posts, None
     except Exception as e:
         primary_err = str(e)
     else:
         primary_err = None
 
-    # Fallback Source: ShareSansar HTML Scrape
     try:
         res = requests.get("https://www.sharesansar.com/market", headers=HEADERS, timeout=15)
         soup = BeautifulSoup(res.text, "html.parser")
@@ -131,21 +199,21 @@ def scrape_market_data(is_closing=False):
         nepse_val = index_box.text.strip() if index_box else "Market Update"
         tables = soup.find_all("table")
         if tables:
-            title = "🏁 NEPSE CLOSING SNAPSHOT" if is_closing else "📊 NEPSE MARKET SNAPSHOT"
-            msg = f"{title}\n🕒 {current_time_str}\n"
+            msg = f"📊 NEPSE MARKET SNAPSHOT\n🕒 {current_time_str}\n"
             msg += f"📈 Index: {nepse_val}\n\n🚀 Top Movers:\n"
             for r in tables[0].find_all("tr")[1:6]:
                 cols = [c.text.strip() for c in r.find_all("td")]
                 if len(cols) >= 4:
                     msg += f"• {cols[0]}: Rs. {cols[1]} ({cols[3]}%)\n"
-            msg += f"\n🔔 Join for daily NEPSE updates:\n👉 {CHANNEL_USERNAME}"
-            return msg, None
-        return None, "ShareSansar market table not found."
+            msg += f"\n🔔 Daily NEPSE Analysis & Alerts:\n👉 {CHANNEL_USERNAME}"
+            posts.append((msg, None))
+            return posts, None
+        return [], "ShareSansar market table unavailable."
     except Exception as e:
-        return None, f"Market Scraper Failed | Primary: {primary_err} | Fallback: {e}"
+        return [], f"Market Scraper Error | Primary: {primary_err} | Fallback: {e}"
 
 
-# 2. Proposed Dividends (Individual Clean Posts)
+# 2. Proposed Dividends
 def scrape_proposed_dividends(history):
     url = "https://www.sharesansar.com/proposed-dividend"
     posts = []
@@ -172,13 +240,13 @@ def scrape_proposed_dividends(history):
                         f"📅 Fiscal Year: {fy}\n\n"
                         f"🔔 Instant NEPSE Alerts:\n👉 {CHANNEL_USERNAME}"
                     )
-                    posts.append(post)
+                    posts.append((post, None))
         return posts, None
     except Exception as e:
         return [], f"Dividend Scraper Error: {e}"
 
 
-# 3. Open IPO / FPO / Right Shares (Individual Clean Posts)
+# 3. Open IPO / FPO with Direct MeroShare Application Form Button
 def scrape_open_issues(history):
     url = "https://www.sharesansar.com/existing-issues"
     posts = []
@@ -205,15 +273,26 @@ def scrape_open_issues(history):
                             f"📦 Total Units: {units}\n"
                             f"🟢 Opening Date: {open_date}\n"
                             f"🔴 Closing Date: {close_date}\n\n"
-                            f"🔔 Never miss an IPO:\n👉 {CHANNEL_USERNAME}"
+                            f"👇 Tap below to open MeroShare IPO Application Form:\n"
+                            f"👉 {CHANNEL_USERNAME}"
                         )
-                        posts.append(post)
+                        apply_button = {
+                            "inline_keyboard": [
+                                [
+                                    {
+                                        "text": f"📝 Apply {symbol} IPO (MeroShare Form)",
+                                        "url": "https://meroshare.cdsc.com.np/#/asba",
+                                    }
+                                ]
+                            ]
+                        }
+                        posts.append((post, apply_button))
         return posts, None
     except Exception as e:
         return [], f"IPO Scraper Error: {e}"
 
 
-# 4. Book Closure & AGM Alerts (Individual Clean Posts)
+# 4. Book Closure & AGM Alerts
 def scrape_agm_book_close(history):
     url = "https://www.sharesansar.com/agm-list"
     posts = []
@@ -237,26 +316,29 @@ def scrape_agm_book_close(history):
                         f"🏛 AGM Date: {agm_date}\n\n"
                         f"🔔 Stay updated on NEPSE:\n👉 {CHANNEL_USERNAME}"
                     )
-                    posts.append(post)
+                    posts.append((post, None))
         return posts, None
     except Exception as e:
         return [], f"AGM Scraper Error: {e}"
 
 
-# 5. Individual Clean Plain-Text News Posts (No Links)
-def scrape_individual_news(history):
+# 5. Curated Business, Bank, Hydro, Broker, Big-Player & IPO Result News
+def scrape_curated_business_news(history):
     feeds = [
         "https://arthasarokar.com/feed",
         "https://bizshala.com/feed",
         "https://www.arthapath.com/feed",
         "https://clickmandu.com/feed",
-        "https://news.google.com/rss/search?q=NEPSE+OR+IPO+Nepal+OR+SEBON+OR+Dividend+Nepal&hl=en-NP&gl=NP&ceid=NP:en",
-        "https://news.google.com/rss/search?q=नेप्से+OR+आईपीओ+OR+लाभांश+OR+सेबोन+OR+बाँडफाँड&hl=ne&gl=NP&ceid=NP:ne",
+        "https://merolagani.com/handlers/rss.ashx",
+        "https://news.google.com/rss/search?q=NEPSE+OR+SEBON+OR+NRB+OR+Hydropower+Nepal+OR+Commercial+Bank+Nepal+when:1d&hl=en-NP&gl=NP&ceid=NP:en",
+        "https://news.google.com/rss/search?q=नेप्से+OR+बैंक+OR+हाइड्रोपावर+OR+ब्रोकर+OR+सेबोन+OR+मौद्रिक+when:1d&hl=ne&gl=NP&ceid=NP:ne",
     ]
     keywords = [
         "ipo", "fpo", "dividend", "bonus", "right", "book close", "agm", "result", "allotment",
         "nepse", "sebon", "nrb", "monetary", "interest", "merger", "profit", "quarterly", "eps",
-        "लाभांश", "बोनस", "हकप्रद", "आईपीओ", "नतिजा", "बाँडफाँड", "नेप्से", "सेबोन", "मौद्रिक", "ब्याजदर", "नाफा", "वित्तीय",
+        "hydro", "hydropower", "bank", "broker", "microfinance", "insurance", "liquidity", "cd ratio",
+        "लाभांश", "बोनस", "हकप्रद", "आईपीओ", "नतिजा", "बाँडफाँड", "नेप्से", "सेबोन", "मौद्रिक",
+        "ब्याजदर", "नाफा", "वित्तीय", "बैंक", "हाइड्रोपावर", "ब्रोकर", "लगानीकर्ता", "पुँजीबजार",
     ]
     result_keywords = ["result", "allotment", "नतिजा", "बाँडफाँड"]
 
@@ -268,14 +350,15 @@ def scrape_individual_news(history):
             feed = feedparser.parse(feed_url)
             if not feed.entries:
                 continue
-            for entry in feed.entries[:8]:
+            for entry in feed.entries[:10]:
+                if not is_within_recent_hours(entry, hours=3):
+                    continue
+
                 raw_title = entry.get("title", "").strip()
                 raw_summary = entry.get("summary", "") or entry.get("description", "")
 
-                title = clean_text(raw_title)
-                summary = clean_text(raw_summary)
-
-                if not title or len(title) < 12:
+                title = extract_clean_sentences(raw_title)
+                if not title or len(title) < 15:
                     continue
 
                 h = get_hash(title.lower())
@@ -286,11 +369,8 @@ def scrape_individual_news(history):
                 if any(k in title_lower for k in keywords):
                     history.append(h)
 
-                    # Clean short summary without links
-                    short_detail = ""
-                    if summary and summary.lower() != title_lower and len(summary) > 25:
-                        trimmed = summary[:240].rsplit(" ", 1)[0]
-                        short_detail = f"\n\n📝 {trimmed}..."
+                    clean_body = extract_clean_sentences(raw_summary, title=title)
+                    body_block = f"\n\n📝 {clean_body}" if clean_body else ""
 
                     is_ipo_result = ("ipo" in title_lower or "आईपीओ" in title_lower) and any(
                         rk in title_lower for rk in result_keywords
@@ -298,23 +378,40 @@ def scrape_individual_news(history):
 
                     if is_ipo_result:
                         post = (
-                            f"🎊 IPO RESULT / ALLOTMENT UPDATE\n\n"
-                            f"📌 {title}{short_detail}\n\n"
-                            f"ℹ️ Check your result on CDSC MeroShare IPO Result portal.\n"
+                            f"🎊 IPO RESULT / ALLOTMENT PUBLISHED\n\n"
+                            f"📌 {title}{body_block}\n\n"
+                            f"👇 Enter your 16-digit BOID in our Bot or CDSC Form to check your result:\n"
                             f"👉 {CHANNEL_USERNAME}"
                         )
+                        result_buttons = {
+                            "inline_keyboard": [
+                                [
+                                    {
+                                        "text": "🤖 Check Result in Bot (Enter BOID)",
+                                        "url": f"https://t.me/{BOT_USERNAME}?start=checkipo",
+                                    }
+                                ],
+                                [
+                                    {
+                                        "text": "🏛 Official CDSC BOID Form",
+                                        "url": "https://iporesult.cdsc.com.np/",
+                                    }
+                                ],
+                            ]
+                        }
+                        individual_posts.append((post, result_buttons))
                     else:
                         post = (
-                            f"📰 NEPSE & MARKET UPDATE\n\n"
-                            f"📌 {title}{short_detail}\n\n"
-                            f"🔔 Join for clean & fast updates:\n👉 {CHANNEL_USERNAME}"
+                            f"📰 NEPSE & BUSINESS INTELLIGENCE\n\n"
+                            f"📌 {title}{body_block}\n\n"
+                            f"🔔 Clean & Fast Market Updates:\n👉 {CHANNEL_USERNAME}"
                         )
+                        individual_posts.append((post, None))
 
-                    individual_posts.append(post)
-                    if len(individual_posts) >= 5:
+                    if len(individual_posts) >= 6:
                         return individual_posts, feed_errors
         except Exception as e:
-            feed_errors.append(f"RSS Feed Error ({feed_url}): {e}")
+            feed_errors.append(f"Feed Error ({feed_url}): {e}")
 
     return individual_posts, feed_errors
 
@@ -322,68 +419,61 @@ def scrape_individual_news(history):
 def main():
     history = load_history()
     errors = []
-    sent_count = 0
+    post_queue = []
 
     weekday = now.weekday()  # Sun=6, Mon=0, Tue=1, Wed=2, Thu=3
     is_market_day = weekday in [6, 0, 1, 2, 3]
     hour = now.hour
 
-    # 1. Market Update (During Market Hours 11 AM - 3 PM & Closing Summary at 3 PM - 4 PM)
     if is_market_day and (11 <= hour <= 16):
         is_closing = hour >= 15
-        market_msg, err = scrape_market_data(is_closing=is_closing)
-        if market_msg and send_telegram_post(market_msg):
-            sent_count += 1
+        market_posts, err = build_market_and_indicator_posts(is_closing=is_closing)
+        post_queue.extend(market_posts)
         if err:
             errors.append(err)
 
-    # 2. Individual Dividend Posts
     div_posts, err = scrape_proposed_dividends(history)
+    post_queue.extend(div_posts)
     if err:
         errors.append(err)
-    for post in div_posts:
-        if send_telegram_post(post):
-            sent_count += 1
 
-    # 3. Individual Open IPO / Share Issue Posts
     ipo_posts, err = scrape_open_issues(history)
+    post_queue.extend(ipo_posts)
     if err:
         errors.append(err)
-    for post in ipo_posts:
-        if send_telegram_post(post):
-            sent_count += 1
 
-    # 4. Individual Book Closure & AGM Posts
     agm_posts, err = scrape_agm_book_close(history)
+    post_queue.extend(agm_posts)
     if err:
         errors.append(err)
-    for post in agm_posts:
-        if send_telegram_post(post):
-            sent_count += 1
 
-    # 5. Individual Clean Plain-Text News Posts (1 by 1, zero links)
-    news_posts, feed_errs = scrape_individual_news(history)
+    news_posts, feed_errs = scrape_curated_business_news(history)
+    post_queue.extend(news_posts)
     errors.extend(feed_errs)
-    for post in news_posts:
-        if send_telegram_post(post):
-            sent_count += 1
 
-    # 6. Fallback so no 2-hour cycle is completely empty
-    if sent_count == 0:
-        market_msg, err = scrape_market_data(is_closing=True)
-        if market_msg:
-            send_telegram_post(market_msg)
-        elif err:
+    if not post_queue:
+        fallback_posts, err = build_market_and_indicator_posts(is_closing=True)
+        post_queue.extend(fallback_posts)
+        if err:
             errors.append(err)
 
-    # 7. Detailed Error Report to Admin if any scraper fails
-    if errors:
-        error_report = "⚠️ SCRAPER DIAGNOSTIC REPORT\n"
-        error_report += f"🕒 {current_time_str}\n\n"
-        error_report += "\n".join(f"• {e}" for e in errors)
-        send_telegram_post(error_report)
-
     save_history(history)
+
+    # Drip Delivery: Send 1 post every 3 minutes (180 seconds)
+    total_posts = len(post_queue)
+    for idx, (post_text, markup) in enumerate(post_queue):
+        publish_message(post_text, reply_markup=markup)
+        if idx < total_posts - 1:
+            time.sleep(180)
+
+    if errors and BOT_TOKEN and ADMIN_CHAT_ID:
+        error_report = f"⚠️ SCRAPER DIAGNOSTIC REPORT\n🕒 {current_time_str}\n\n"
+        error_report += "\n".join(f"• {e}" for e in errors)
+        requests.post(
+            f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
+            json={"chat_id": ADMIN_CHAT_ID, "text": error_report},
+            timeout=15,
+        )
 
 
 if __name__ == "__main__":
