@@ -23,7 +23,7 @@ jobs:
       - name: Install Libraries
         run: |
           pip install --upgrade pip
-          pip install -r requirements.txt
+          pip install requests beautifulsoup4 feedparser nepse-scraper pytz
 
       - name: Run Web Scraper
         env:
