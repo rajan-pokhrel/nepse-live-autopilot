@@ -2,7 +2,8 @@ name: Continuous NEPSE Scraper & Bot
 
 on:
   schedule:
-    - cron: '*/15 4-14 * * *'
+    # Runs every 2 hours automatically
+    - cron: '0 */2 * * *'
   workflow_dispatch:
 
 permissions:
