@@ -1,8 +1,13 @@
 name: Continuous NEPSE Scraper & Bot
 
 on:
+  push:
+    paths:
+      - 'main.py'
+      - '.github/workflows/autopilot.yml'
   schedule:
-    - cron: '0 */2 * * *'
+    # Runs every 2 hours on the hour in NPT (10:00 PM, 12:00 AM, 2:00 AM, 4:00 AM, 6:00 AM, 8:00 AM, 10:00 AM, 12:00 PM, 2:00 PM, 4:00 PM, 6:00 PM, 8:00 PM)
+    - cron: '15 0,2,4,6,8,10,12,14,16,18,20,22 * * *'
   workflow_dispatch:
 
 permissions:
@@ -25,7 +30,7 @@ jobs:
           pip install --upgrade pip
           pip install requests beautifulsoup4 feedparser nepse-scraper pytz
 
-      - name: Run Web Scraper
+      - name: Run Web Scraper & Drip Publisher
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           ADMIN_CHAT_ID: ${{ secrets.ADMIN_CHAT_ID }}
