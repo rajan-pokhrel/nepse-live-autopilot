@@ -48,8 +48,8 @@ def get_hash(text):
     return hashlib.md5(text.encode("utf-8")).hexdigest()
 
 
-def is_within_recent_hours(entry, hours=3):
-    """Filter only fresh updates published within the last 2-3 hours."""
+def is_within_recent_hours(entry, hours=12):
+    """Filter fresh updates published within the last 12 hours so every 2-hour cycle has quality posts."""
     parsed_time = entry.get("published_parsed") or entry.get("updated_parsed")
     if not parsed_time:
         return True
@@ -64,7 +64,6 @@ def is_strictly_nepali_market_news(title, body):
     """Strictly allow ONLY Nepal / NEPSE related news and block all Indian / foreign bank news."""
     combined = f"{title} {body}".lower()
 
-    # 1. Hard block foreign/Indian terms
     blocked_terms = [
         "india", "indian", "rbi", "reserve bank of india", "mumbai", "delhi", "kolkata",
         "chennai", "bengaluru", "sensex", "nifty", "bse", "nse india", "sebi", "rupee",
@@ -75,7 +74,6 @@ def is_strictly_nepali_market_news(title, body):
     if any(b in combined for b in blocked_terms):
         return False
 
-    # 2. Must explicitly relate to Nepal / NEPSE ecosystem
     nepal_markers = [
         "nepal", "nepse", "kathmandu", "sebon", "nrb", "rastra bank", "meroshare", "cdsc",
         "lalitpur", "pokhara", "biratnagar", "chitwan", "hydropower", "rupees", "npr",
@@ -96,8 +94,8 @@ def is_strictly_nepali_market_news(title, body):
     return any(m in combined for m in nepal_markers)
 
 
-def extract_clean_sentences(raw_html, title="", max_chars=1800):
-    """Extract clean, detailed, uncut sentences (up to 1800 chars, well within Telegram's 4096 limit)."""
+def extract_clean_sentences(raw_html, title="", source_name="", max_chars=1800):
+    """Extract clean, detailed, uncut sentences without repeating title or source name."""
     soup = BeautifulSoup(raw_html, "html.parser")
     text = soup.get_text(" ", strip=True)
     text = re.sub(r"\s+", " ", text).strip()
@@ -110,6 +108,9 @@ def extract_clean_sentences(raw_html, title="", max_chars=1800):
 
     if title and text.lower().startswith(title.lower()):
         text = text[len(title):].lstrip(" :-–|")
+
+    if source_name and text.lower().endswith(source_name.lower()):
+        text = text[:-len(source_name)].rstrip(" :-–|")
 
     if text.endswith("...") or text.endswith("…"):
         sentences = re.split(r"(?<=[।.!?])\s+", text)
@@ -138,7 +139,6 @@ def publish_message(text, reply_markup=None):
         print("CRITICAL: TELEGRAM_BOT_TOKEN missing in GitHub Secrets.")
         return False
 
-    # Safety guard for Telegram's 4096 character limit
     if len(text) > 4000:
         text = text[:3990].rsplit(" ", 1)[0]
 
@@ -394,13 +394,12 @@ def scrape_curated_business_news(history):
             if not feed.entries:
                 continue
             for entry in feed.entries[:10]:
-                if not is_within_recent_hours(entry, hours=3):
+                if not is_within_recent_hours(entry, hours=12):
                     continue
 
                 raw_title = entry.get("title", "").strip()
                 raw_summary = entry.get("summary", "") or entry.get("description", "")
 
-                # Extract original publisher name if provided by Google News RSS
                 source_name = default_source
                 if hasattr(entry, "source") and isinstance(entry.source, dict) and entry.source.get("title"):
                     source_name = entry.source.get("title").strip()
@@ -409,13 +408,12 @@ def scrape_curated_business_news(history):
                     if len(parts[1]) < 40:
                         source_name = parts[1].strip()
 
-                title = extract_clean_sentences(raw_title, max_chars=300)
+                title = extract_clean_sentences(raw_title, source_name=source_name, max_chars=300)
                 if not title or len(title) < 15:
                     continue
 
-                clean_body = extract_clean_sentences(raw_summary, title=title, max_chars=1800)
+                clean_body = extract_clean_sentences(raw_summary, title=title, source_name=source_name, max_chars=1800)
 
-                # Strictly verify it is about Nepal / NEPSE (blocks all Indian RBI / DCB bank news)
                 if not is_strictly_nepali_market_news(title, clean_body):
                     continue
 
