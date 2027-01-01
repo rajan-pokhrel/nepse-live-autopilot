@@ -24,7 +24,7 @@ current_time_str = now.strftime("%Y-%m-%d %I:%M %p")
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-    "Accept-Language": "en-US,en;q=0.9",
+    "Accept-Language": "en-US,en;q=0.9,ne;q=0.8",
 }
 
 
@@ -41,15 +41,15 @@ def load_history():
 def save_history(history):
     os.makedirs(os.path.dirname(HISTORY_FILE), exist_ok=True)
     with open(HISTORY_FILE, "w", encoding="utf-8") as f:
-        json.dump(history[-800:], f, ensure_ascii=False, indent=2)
+        json.dump(history[-1200:], f, ensure_ascii=False, indent=2)
 
 
 def get_hash(text):
     return hashlib.md5(text.encode("utf-8")).hexdigest()
 
 
-def is_within_recent_hours(entry, hours=12):
-    """Filter fresh updates published within the last 12 hours so every 2-hour cycle has quality posts."""
+def is_within_recent_hours(entry, hours=14):
+    """Keep fresh news from the last 14 hours so every 2-hour cycle has rich content."""
     parsed_time = entry.get("published_parsed") or entry.get("updated_parsed")
     if not parsed_time:
         return True
@@ -61,7 +61,7 @@ def is_within_recent_hours(entry, hours=12):
 
 
 def is_strictly_nepali_market_news(title, body):
-    """Strictly allow ONLY Nepal / NEPSE related news and block all Indian / foreign bank news."""
+    """Strictly allow ONLY Nepal / NEPSE related news and block all Indian / foreign / generic SEO spam."""
     combined = f"{title} {body}".lower()
 
     blocked_terms = [
@@ -69,6 +69,7 @@ def is_strictly_nepali_market_news(title, body):
         "chennai", "bengaluru", "sensex", "nifty", "bse", "nse india", "sebi", "rupee",
         "inr", "dcb bank", "hdfc", "icici", "sbi bank", "axis bank", "kotak", "yes bank",
         "pakistan", "bangladesh", "dhaka", "karachi", "sri lanka", "wall street", "nasdaq",
+        "free nepse stock research", "year by year", "top companies by market cap",
         "भारत", "भारतीय", "मुम्बई", "दिल्ली", "सेन्सेक्स", "निफ्टी"
     ]
     if any(b in combined for b in blocked_terms):
@@ -76,7 +77,7 @@ def is_strictly_nepali_market_news(title, body):
 
     nepal_markers = [
         "nepal", "nepse", "kathmandu", "sebon", "nrb", "rastra bank", "meroshare", "cdsc",
-        "lalitpur", "pokhara", "biratnagar", "chitwan", "hydropower", "rupees", "npr",
+        "lalitpur", "pokhara", "biratnagar", "chitwan", "hydropower", "rupees", "npr", "crore", "arab",
         "nabil", "global ime", "nicasia", "nic asia", "nmb", "sanima", "prabhu", "siddhartha",
         "everest bank", "standard chartered", "himalayan bank", "kumari", "laxmi sunrise",
         "machhapuchchhre", "citizens bank", "prime commercial", "agricultural development bank",
@@ -89,16 +90,23 @@ def is_strictly_nepali_market_news(title, body):
         "ngadi", "radhi", "rasuwagadhi", "sanjjen", "madhya bhotekoshi", "sahash urja",
         "mandakini", "super madi", "dordi", "singati", "mountain energy", "green ventures",
         "नेपाल", "नेप्से", "काठमाडौँ", "काठमाडौं", "सेबोन", "राष्ट्र बैंक", "मेरोसेयर",
-        "ललितपुर", "पोखरा", "विराटनगर", "चितवन", "हाइड्रोपावर", "ब्रोकर", "आईपीओ", "लाभांश", "बोनस"
+        "ललितपुर", "पोखरा", "विराटनगर", "चितवन", "हाइड्रोपावर", "ब्रोकर", "आईपीओ", "लाभांश", "बोनस", "कारोबार"
     ]
     return any(m in combined for m in nepal_markers)
 
 
-def extract_clean_sentences(raw_html, title="", source_name="", max_chars=1800):
-    """Extract clean, detailed, uncut sentences without repeating title or source name."""
+def extract_clean_sentences(raw_html, title="", source_name="", max_chars=1800, is_body=False):
+    """Extract clean, uncut sentences and completely strip WordPress RSS boilerplate."""
     soup = BeautifulSoup(raw_html, "html.parser")
     text = soup.get_text(" ", strip=True)
     text = re.sub(r"\s+", " ", text).strip()
+
+    # Strip WordPress RSS feed footers & bracketed ellipses
+    text = re.sub(r"Continue reading\s*[\"“].*?[\"”].*$", "", text, flags=re.IGNORECASE).strip()
+    text = re.sub(r"Continue reading.*$", "", text, flags=re.IGNORECASE).strip()
+    text = re.sub(r"The post\s+.*?\s+appeared first on\s+.*$", "", text, flags=re.IGNORECASE).strip()
+    text = re.sub(r"Read more.*$", "", text, flags=re.IGNORECASE).strip()
+    text = re.sub(r"\[\s*(?:\.\.\.|…)\s*\]", "", text).strip()
 
     for sep in [" - ", " | ", " – "]:
         if sep in text:
@@ -112,17 +120,20 @@ def extract_clean_sentences(raw_html, title="", source_name="", max_chars=1800):
     if source_name and text.lower().endswith(source_name.lower()):
         text = text[:-len(source_name)].rstrip(" :-–|")
 
-    if text.endswith("...") or text.endswith("…"):
-        sentences = re.split(r"(?<=[।.!?])\s+", text)
-        complete = [s for s in sentences if not (s.endswith("...") or s.endswith("…"))]
-        text = " ".join(complete).strip()
+    if not is_body:
+        return text[:max_chars].strip()
 
+    # For body text: keep only complete sentences ending with proper punctuation
     sentences = re.split(r"(?<=[।.!?])\s+", text)
     selected = []
     char_count = 0
     for s in sentences:
         s = s.strip()
-        if len(s) < 15:
+        if len(s) < 20:
+            continue
+        if not s.endswith(("।", ".", "!", "?")):
+            continue
+        if any(junk in s.lower() for junk in ["continue reading", "appeared first on", "read more", "click here"]):
             continue
         if char_count + len(s) <= max_chars:
             selected.append(s)
@@ -171,7 +182,7 @@ def publish_message(text, reply_markup=None):
     return success
 
 
-# 1. Market Pulse, Sector Rotation & Smart Money / Volume Indicators
+# 1. Market Pulse, Sector Rotation, Top Movers & Smart Money / Volume Indicators
 def build_market_and_indicator_posts(is_closing=False):
     posts = []
     try:
@@ -179,21 +190,23 @@ def build_market_and_indicator_posts(is_closing=False):
 
         scraper = Nepse_scraper()
         summary = scraper.get_market_summary()
-        gainers = scraper.get_top_gainers()[:5]
-        losers = scraper.get_top_losers()[:5]
+        gainers = scraper.get_top_gainers()[:7]
+        losers = scraper.get_top_losers()[:7]
         sub_indices = scraper.get_sub_indices()
-        turnover_stocks = scraper.get_top_turnover()[:5]
+        turnover_stocks = scraper.get_top_turnover()[:7]
+        volume_stocks = scraper.get_top_volume()[:5] if hasattr(scraper, "get_top_volume") else []
 
         if summary and gainers:
             title = "🏁 NEPSE MARKET CLOSING REPORT" if is_closing else "📊 NEPSE LIVE MARKET & SECTOR PULSE"
             msg = f"{title}\n🕒 {current_time_str}\n\n"
             msg += f"📈 NEPSE Index: {summary.get('NEPSE Index', 'N/A')}\n"
             msg += f"💰 Total Turnover: Rs. {summary.get('Total Turnover Rs:', 'N/A')}\n"
-            msg += f"🔄 Traded Shares: {summary.get('Total Traded Shares', 'N/A')}\n\n"
+            msg += f"🔄 Traded Shares: {summary.get('Total Traded Shares', 'N/A')}\n"
+            msg += f"🧾 Total Transactions: {summary.get('Total Transactions', 'N/A')}\n\n"
 
             if sub_indices:
-                msg += "🏛 Sector Rotation (Banking, Hydro & Others):\n"
-                for sec in sub_indices[:7]:
+                msg += "🏛 Sector Rotation (Sub-Indices):\n"
+                for sec in sub_indices[:10]:
                     sec_name = sec.get("index", "Sector")
                     sec_chg = float(sec.get("percentageChange", 0))
                     icon = "🟢" if sec_chg >= 0 else "🔴"
@@ -212,17 +225,22 @@ def build_market_and_indicator_posts(is_closing=False):
             posts.append((msg, None))
 
             if turnover_stocks:
-                ind_msg = f"📡 SMART MONEY & VOLUME INDICATOR\n🕒 {current_time_str}\n\n"
-                ind_msg += "💎 Top Institutional / High-Turnover Stocks:\n"
+                ind_msg = f"📡 SMART MONEY, TURNOVER & VOLUME RADAR\n🕒 {current_time_str}\n\n"
+                ind_msg += "💎 Top High-Turnover Stocks (Institutional Activity):\n"
                 for t in turnover_stocks:
                     sym = t.get("symbol", "")
                     ltp = t.get("ltp", "")
                     turn = t.get("turnover", "")
                     ind_msg += f"• {sym} — LTP: Rs. {ltp} | Turnover: Rs. {turn}\n"
 
-                ind_msg += "\n📊 Technical Signal Note:\n"
-                ind_msg += "• Stocks leading in both turnover and positive price action indicate strong institutional accumulation.\n"
-                ind_msg += "• Watch support/resistance levels and RSI momentum before entering.\n"
+                if volume_stocks:
+                    ind_msg += "\n📦 Top High-Volume Traded Shares:\n"
+                    for v in volume_stocks:
+                        ind_msg += f"• {v.get('symbol', '')}: {v.get('shareTraded', '')} Kitta (LTP: Rs. {v.get('ltp', '')})\n"
+
+                ind_msg += "\n📊 Technical & Trading Note:\n"
+                ind_msg += "• High turnover paired with green closing signals strong institutional accumulation.\n"
+                ind_msg += "• Check 14-day RSI, MACD crossover, and key support zones before taking entries.\n"
                 ind_msg += f"\n📡 Source: NEPSE Live Floor & Market Data\n👉 {CHANNEL_USERNAME}"
                 posts.append((ind_msg, None))
 
@@ -241,7 +259,7 @@ def build_market_and_indicator_posts(is_closing=False):
         if tables:
             msg = f"📊 NEPSE MARKET SNAPSHOT\n🕒 {current_time_str}\n"
             msg += f"📈 Index: {nepse_val}\n\n🚀 Top Movers:\n"
-            for r in tables[0].find_all("tr")[1:6]:
+            for r in tables[0].find_all("tr")[1:8]:
                 cols = [c.text.strip() for c in r.find_all("td")]
                 if len(cols) >= 4:
                     msg += f"• {cols[0]}: Rs. {cols[1]} ({cols[3]}%)\n"
@@ -253,7 +271,7 @@ def build_market_and_indicator_posts(is_closing=False):
         return [], f"Market Scraper Error | Primary: {primary_err} | Fallback: {e}"
 
 
-# 2. Proposed Dividends
+# 2. Proposed Dividends (Bonus + Cash)
 def scrape_proposed_dividends(history):
     url = "https://www.sharesansar.com/proposed-dividend"
     posts = []
@@ -263,7 +281,7 @@ def scrape_proposed_dividends(history):
         table = soup.find("table")
         if not table:
             return [], "Dividend table not found on ShareSansar."
-        for r in table.find_all("tr")[1:8]:
+        for r in table.find_all("tr")[1:10]:
             cols = [c.text.strip() for c in r.find_all("td")]
             if len(cols) >= 6:
                 symbol, company, bonus, cash, total = cols[1], cols[2], cols[3], cols[4], cols[5]
@@ -287,7 +305,7 @@ def scrape_proposed_dividends(history):
         return [], f"Dividend Scraper Error: {e}"
 
 
-# 3. Open IPO / FPO with Direct MeroShare Application Form Button
+# 3. Open IPO / FPO / Right Share with Direct MeroShare Application Form Button
 def scrape_open_issues(history):
     url = "https://www.sharesansar.com/existing-issues"
     posts = []
@@ -297,7 +315,7 @@ def scrape_open_issues(history):
         table = soup.find("table")
         if not table:
             return [], "Existing issues table not found on ShareSansar."
-        for r in table.find_all("tr")[1:8]:
+        for r in table.find_all("tr")[1:10]:
             cols = [c.text.strip() for c in r.find_all("td")]
             if len(cols) >= 6:
                 symbol, company, units = cols[1], cols[2], cols[3]
@@ -344,7 +362,7 @@ def scrape_agm_book_close(history):
         table = soup.find("table")
         if not table:
             return [], "AGM table not found on ShareSansar."
-        for r in table.find_all("tr")[1:6]:
+        for r in table.find_all("tr")[1:8]:
             cols = [c.text.strip() for c in r.find_all("td")]
             if len(cols) >= 5:
                 symbol, company, agm_date, book_close = cols[1], cols[2], cols[3], cols[4]
@@ -365,7 +383,7 @@ def scrape_agm_book_close(history):
         return [], f"AGM Scraper Error: {e}"
 
 
-# 5. Strictly Nepal Business, Bank, Hydro, Broker & IPO Result News (With Source Disclosure)
+# 5. Direct Nepali Business & Share Market Portals (Full Detailed Summaries Only - Zero Empty Titles)
 def scrape_curated_business_news(history):
     feeds = [
         ("Arthasarokar", "https://arthasarokar.com/feed"),
@@ -373,46 +391,45 @@ def scrape_curated_business_news(history):
         ("Arthapath", "https://www.arthapath.com/feed"),
         ("Clickmandu", "https://clickmandu.com/feed"),
         ("MeroLagani", "https://merolagani.com/handlers/rss.ashx"),
-        ("Nepal Market News", "https://news.google.com/rss/search?q=(NEPSE+OR+SEBON+OR+%22Nepal+Rastra+Bank%22+OR+%22Hydropower+Nepal%22+OR+%22Commercial+Bank+Nepal%22)+when:1d&hl=en-NP&gl=NP&ceid=NP:en"),
-        ("नेपाली सेयर बजार", "https://news.google.com/rss/search?q=(नेप्से+OR+सेबोन+OR+राष्ट्र+बैंक+OR+हाइड्रोपावर+OR+आईपीओ)+when:1d&hl=ne&gl=NP&ceid=NP:ne"),
+        ("BikashNews", "https://www.bikashnews.com/feed"),
+        ("Arthadabali", "https://arthadabali.com/feed"),
+        ("Karobar Daily", "https://www.karobardaily.com/feed"),
+        ("NepseAlpha", "https://nepsealpha.com/feed"),
+        ("ShareSansar", "https://www.sharesansar.com/rss"),
     ]
     keywords = [
         "ipo", "fpo", "dividend", "bonus", "right", "book close", "agm", "result", "allotment",
         "nepse", "sebon", "nrb", "monetary", "interest", "merger", "profit", "quarterly", "eps",
         "hydro", "hydropower", "bank", "broker", "microfinance", "insurance", "liquidity", "cd ratio",
         "लाभांश", "बोनस", "हकप्रद", "आईपीओ", "नतिजा", "बाँडफाँड", "नेप्से", "सेबोन", "मौद्रिक",
-        "ब्याजदर", "नाफा", "वित्तीय", "बैंक", "हाइड्रोपावर", "ब्रोकर", "लगानीकर्ता", "पुँजीबजार",
+        "ब्याजदर", "नाफा", "वित्तीय", "बैंक", "हाइड्रोपावर", "ब्रोकर", "लगानीकर्ता", "पुँजीबजार", "कारोबार",
     ]
     result_keywords = ["result", "allotment", "नतिजा", "बाँडफाँड"]
 
     individual_posts = []
     feed_errors = []
 
-    for default_source, feed_url in feeds:
+    for source_name, feed_url in feeds:
         try:
             feed = feedparser.parse(feed_url)
             if not feed.entries:
                 continue
             for entry in feed.entries[:10]:
-                if not is_within_recent_hours(entry, hours=12):
+                if not is_within_recent_hours(entry, hours=14):
                     continue
 
                 raw_title = entry.get("title", "").strip()
                 raw_summary = entry.get("summary", "") or entry.get("description", "")
 
-                source_name = default_source
-                if hasattr(entry, "source") and isinstance(entry.source, dict) and entry.source.get("title"):
-                    source_name = entry.source.get("title").strip()
-                elif " - " in raw_title:
-                    parts = raw_title.rsplit(" - ", 1)
-                    if len(parts[1]) < 40:
-                        source_name = parts[1].strip()
-
-                title = extract_clean_sentences(raw_title, source_name=source_name, max_chars=300)
+                title = extract_clean_sentences(raw_title, source_name=source_name, max_chars=300, is_body=False)
                 if not title or len(title) < 15:
                     continue
 
-                clean_body = extract_clean_sentences(raw_summary, title=title, source_name=source_name, max_chars=1800)
+                clean_body = extract_clean_sentences(raw_summary, title=title, source_name=source_name, max_chars=1800, is_body=True)
+
+                # Strictly reject any post without a rich, full body paragraph (minimum 90 chars)
+                if not clean_body or len(clean_body) < 90:
+                    continue
 
                 if not is_strictly_nepali_market_news(title, clean_body):
                     continue
@@ -425,8 +442,6 @@ def scrape_curated_business_news(history):
                 if any(k in title_lower for k in keywords):
                     history.append(h)
 
-                    body_block = f"\n\n📝 {clean_body}" if clean_body else ""
-
                     is_ipo_result = ("ipo" in title_lower or "आईपीओ" in title_lower) and any(
                         rk in title_lower for rk in result_keywords
                     )
@@ -434,7 +449,8 @@ def scrape_curated_business_news(history):
                     if is_ipo_result:
                         post = (
                             f"🎊 IPO RESULT / ALLOTMENT PUBLISHED\n\n"
-                            f"📌 {title}{body_block}\n\n"
+                            f"📌 {title}\n\n"
+                            f"📝 {clean_body}\n\n"
                             f"📡 Source: {source_name}\n"
                             f"👇 Enter your 16-digit BOID in our Bot or CDSC Form to check your result:\n"
                             f"👉 {CHANNEL_USERNAME}"
@@ -459,16 +475,17 @@ def scrape_curated_business_news(history):
                     else:
                         post = (
                             f"📰 NEPSE & BUSINESS INTELLIGENCE\n\n"
-                            f"📌 {title}{body_block}\n\n"
+                            f"📌 {title}\n\n"
+                            f"📝 {clean_body}\n\n"
                             f"📡 Source: {source_name}\n"
                             f"👉 {CHANNEL_USERNAME}"
                         )
                         individual_posts.append((post, None))
 
-                    if len(individual_posts) >= 6:
+                    if len(individual_posts) >= 8:
                         return individual_posts, feed_errors
         except Exception as e:
-            feed_errors.append(f"Feed Error ({default_source}): {e}")
+            feed_errors.append(f"Feed Error ({source_name}): {e}")
 
     return individual_posts, feed_errors
 
@@ -482,6 +499,7 @@ def main():
     is_market_day = weekday in [6, 0, 1, 2, 3]
     hour = now.hour
 
+    # Live Market & Volume Radar during market hours (11 AM - 4 PM)
     if is_market_day and (11 <= hour <= 16):
         is_closing = hour >= 15
         market_posts, err = build_market_and_indicator_posts(is_closing=is_closing)
@@ -508,6 +526,7 @@ def main():
     post_queue.extend(news_posts)
     errors.extend(feed_errs)
 
+    # Always ensure at least Market Closing Summary & Smart Money Radar is posted if queue is empty
     if not post_queue:
         fallback_posts, err = build_market_and_indicator_posts(is_closing=True)
         post_queue.extend(fallback_posts)
